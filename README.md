@@ -2,9 +2,13 @@
 
 A cross-platform (Linux & macOS) multi-project, multi-agent workbench for the [Herdr](https://herdr.dev) desktop app (`herdr-app` + `hc`) running parallel **Grok Build (`agent`)** and **Antigravity (`agy`)** sessions.
 
+![Stats & Quota Dashboard](assets/stats-dashboard.jpg)
+
 ## What's included
 
 ### 1. `mods/timeline` — Session Timeline right panel (`Ctrl+Shift+A`)
+![Session Timeline and Orchestrator Workbench](assets/timeline-workbench.jpg)
+
 Auto-follows the focused `agent` (Grok) or `agy` (Antigravity) tab and shows:
 - **Session title & overview** (auto-generated title, time span, turn count, model, working directory)
 - **Latest summary callout** (what the session last concluded)
@@ -78,6 +82,8 @@ Then:
   ```
 
 ## Recommended companion mods
+
+![Quick Switcher with Live Preview](assets/quick-switcher.jpg)
 
 This setup pairs great with:
 - [`jankeesvw/herdr-space-folders`](https://github.com/jankeesvw/herdr-space-folders) — colored project folders with smart path rules (`examples/herdr-space-folders.json`)
