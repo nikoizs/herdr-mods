@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Read structured session summary & chronological turn timeline for a Herdr terminal.
+Supports grok (~/.grok/sessions), agy (~/.gemini/antigravity-cli/brain), and fallback via hc get.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.parse
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+GROK_HOME = HOME / ".grok"
+AGY_BRAIN = HOME / ".gemini" / "antigravity-cli" / "brain"
+
+EDIT_TOOLS = {"edit_file", "write_file", "search_replace", "create_file", "patch_file", "apply_patch", "multi_edit"}
+READ_TOOLS = {"read_file", "grep", "list_dir", "find_by_name", "glob", "search", "view_file"}
+CMD_TOOLS = {"run_command", "bash", "shell", "exec", "terminal"}
+
+
+def short_path(p: str) -> str:
+    home_str = str(HOME)
+    if p.startswith(home_str):
+        return "~" + p[len(home_str):]
+    return p
+
+
+def fmt_time(iso_or_ms) -> str:
+    if not iso_or_ms:
+        return ""
+    try:
+        if isinstance(iso_or_ms, (int, float)):
+            dt = datetime.fromtimestamp(iso_or_ms / 1000.0).astimezone()
+        else:
+            s = str(iso_or_ms).replace("Z", "+00:00")
+            # Trim nanoseconds to microseconds if present
+            s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+            dt = datetime.fromisoformat(s).astimezone()
+        return dt.strftime("%H:%M")
+    except Exception:
+        return ""
+
+
+def parse_iso_ms(iso: str) -> float:
+    try:
+        s = str(iso).replace("Z", "+00:00")
+        s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+        return datetime.fromisoformat(s).timestamp() * 1000.0
+    except Exception:
+        return 0.0
+
+
+def clean_md(text: str, max_len: int = 240) -> str:
+    if not text:
+        return ""
+    # Strip markdown links [label](url) -> label, code fences, bold/italic markers
+    t = re.sub(r"```[\s\S]*?```", " [code] ", text)
+    t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", t)
+    t = re.sub(r"[`*_#>]+", "", t)
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    joined = " ".join(lines)
+    joined = re.sub(r"\s+", " ", joined).strip()
+    if len(joined) > max_len:
+        return joined[: max_len - 1].rstrip() + "…"
+    return joined
+
+
+def extract_user_text(content) -> str:
+    if isinstance(content, str):
+        raw = content
+    elif isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(item.get("text", ""))
+            elif isinstance(item, str):
+                parts.append(item)
+        raw = "\n".join(parts)
+    else:
+        return ""
+    # Grok wraps the real query in <user_query>...</user_query>; Agy in <USER_REQUEST>...</USER_REQUEST>
+    for tag in ("user_query", "USER_REQUEST"):
+        m = re.search(rf"<{tag}>\s*([\s\S]*?)\s*</{tag}>", raw)
+        if m:
+            raw = m.group(1)
+            break
+    # Strip leading system/user_info/rules XML blocks if still present
+    raw = re.sub(r"<(?:user_info|rules|system-reminder|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?</(?:user_info|rules|system-reminder|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>", "", raw)
+    # Skip pure system-injected blocks that have no real user prompt left
+    if raw.lstrip().startswith("<rules"):
+        return ""
+    return raw.strip()
+
+
+def record_tool(name: str, args, tools_count: dict, files: list):
+    lname = (name or "").lower()
+    if any(k in lname for k in ("edit", "write", "replace", "create", "patch")):
+        tools_count["edit"] += 1
+    elif any(k in lname for k in ("bash", "command", "shell", "exec")):
+        tools_count["cmd"] += 1
+    elif any(k in lname for k in ("read", "grep", "search", "list", "find", "glob", "view")):
+        tools_count["read"] += 1
+    else:
+        tools_count["other"] += 1
+
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = {}
+    if isinstance(args, dict):
+        for k in ("Path", "path", "file_path", "target_file", "FilePath"):
+            v = args.get(k)
+            if isinstance(v, str) and v and not v.startswith("/tmp/"):
+                base = os.path.basename(v.strip().strip('"\'').rstrip("/"))
+                if base and base not in files and len(files) < 5:
+                    files.append(base)
+
+
+def hc_get(addr: str) -> dict:
+    try:
+        r = subprocess.run(["hc", "get", "--json", addr], capture_output=True, text=True, timeout=3)
+        if r.returncode == 0 and r.stdout.strip():
+            return json.loads(r.stdout)
+    except Exception:
+        pass
+    return {}
+
+
+def find_grok_session_dir(pid: int | None, cwd: str) -> Path | None:
+    # 1. Exact PID match in ~/.grok/active_sessions.json
+    active_file = GROK_HOME / "active_sessions.json"
+    if active_file.is_file():
+        try:
+            data = json.loads(active_file.read_text())
+            entries = data if isinstance(data, list) else list(data.values())
+            if pid:
+                for e in entries:
+                    if isinstance(e, dict) and e.get("pid") == pid and e.get("session_id"):
+                        enc = urllib.parse.quote(e.get("cwd") or cwd, safe="")
+                        cand = GROK_HOME / "sessions" / enc / e["session_id"]
+                        if cand.is_dir():
+                            return cand
+        except Exception:
+            pass
+
+    # 2. Fallback: newest session dir under encoded cwd
+    if cwd:
+        enc = urllib.parse.quote(cwd.rstrip("/") or "/", safe="")
+        cwd_dir = GROK_HOME / "sessions" / enc
+        if cwd_dir.is_dir():
+            subs = [d for d in cwd_dir.iterdir() if d.is_dir() and (d / "summary.json").is_file()]
+            if subs:
+                subs.sort(key=lambda d: (d / "summary.json").stat().st_mtime, reverse=True)
+                return subs[0]
+    return None
+
+
+def read_grok(info: dict) -> dict | None:
+    fg = info.get("foreground") or {}
+    pid = fg.get("pid")
+    cwd = fg.get("cwd") or info.get("cwd") or ""
+    sdir = find_grok_session_dir(pid, cwd)
+    if not sdir:
+        return None
+
+    summary_data = {}
+    sfile = sdir / "summary.json"
+    if sfile.is_file():
+        try:
+            summary_data = json.loads(sfile.read_text())
+        except Exception:
+            pass
+
+    # Turn start timestamps from events.jsonl
+    turn_times = {}
+    efile = sdir / "events.jsonl"
+    if efile.is_file():
+        try:
+            with efile.open() as f:
+                for line in f:
+                    if '"turn_started"' not in line:
+                        continue
+                    ev = json.loads(line)
+                    if ev.get("type") == "turn_started":
+                        turn_times[ev.get("turn_number", len(turn_times))] = ev.get("ts")
+        except Exception:
+            pass
+
+    turns = []
+    cur = None
+    cfile = sdir / "chat_history.jsonl"
+    if cfile.is_file():
+        try:
+            with cfile.open() as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    msg = json.loads(line)
+                    mtype = msg.get("type")
+                    if mtype == "user" and not msg.get("synthetic_reason"):
+                        prompt = extract_user_text(msg.get("content"))
+                        if not prompt:
+                            continue
+                        idx = len(turns)
+                        cur = {
+                            "index": idx + 1,
+                            "time": fmt_time(turn_times.get(idx)),
+                            "prompt": clean_md(prompt, 180),
+                            "prompt_full": prompt[:600],
+                            "outcome": "",
+                            "tools": {"edit": 0, "read": 0, "cmd": 0, "other": 0},
+                            "files": [],
+                        }
+                        turns.append(cur)
+                    elif mtype == "assistant" and cur is not None:
+                        text = msg.get("content")
+                        if isinstance(text, str) and text.strip():
+                            cur["outcome"] = clean_md(text, 220)
+                            cur["outcome_full"] = text.strip()[:800]
+                        for tc in msg.get("tool_calls") or []:
+                            fn = tc.get("function") if isinstance(tc, dict) else None
+                            name = (fn or tc).get("name") if isinstance(tc, dict) else ""
+                            args = (fn or tc).get("arguments") or (tc.get("args") if isinstance(tc, dict) else {})
+                            record_tool(name, args, cur["tools"], cur["files"])
+        except Exception:
+            pass
+
+    title = summary_data.get("generated_title") or summary_data.get("session_summary") or info.get("title") or ""
+    if not title and turns:
+        title = turns[0]["prompt"][:72]
+    last_summary = summary_data.get("last_turn_summary") or (turns[-1]["outcome"] if turns else "")
+
+    return {
+        "source": "grok",
+        "title": title,
+        "summary": last_summary,
+        "goal": turns[0]["prompt"] if turns else "",
+        "model": summary_data.get("current_model_id") or "",
+        "cwd": short_path(cwd),
+        "started_at": fmt_time(summary_data.get("created_at") or info.get("created_ms")),
+        "updated_at": fmt_time(summary_data.get("last_active_at") or info.get("status_ms")),
+        "turn_count": len(turns),
+        "turns": turns[-10:][::-1],  # newest first, up to 10 turns
+    }
+
+
+def agy_titles() -> dict[str, str]:
+    titles = {}
+    try:
+        r = subprocess.run(["agy", "conversations", "list", "--limit", "0"], capture_output=True, text=True, timeout=3)
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                m = re.match(r"^([0-9a-f-]{36})\s+\S+\s+\S+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+\S+\s+(.*)$", line.strip())
+                if m:
+                    cid, title = m.group(1), m.group(2).strip()
+                    if title and title != "(untitled)":
+                        titles[cid] = title
+    except Exception:
+        pass
+    return titles
+
+
+def find_agy_transcript(info: dict) -> tuple[str | None, Path | None]:
+    if not AGY_BRAIN.is_dir():
+        return None, None
+    created_ms = info.get("created_ms") or 0
+    status_ms = info.get("status_ms") or 0
+    fg = info.get("foreground") or {}
+    cwd = fg.get("cwd") or info.get("cwd") or ""
+
+    # Gather recent transcripts sorted by mtime desc
+    cands = []
+    for d in AGY_BRAIN.iterdir():
+        if not d.is_dir():
+            continue
+        tf = d / ".system_generated" / "logs" / "transcript.jsonl"
+        if tf.is_file():
+            try:
+                cands.append((tf.stat().st_mtime * 1000.0, d.name, tf))
+            except Exception:
+                pass
+    cands.sort(reverse=True)
+
+    best = None
+    best_score = -1
+    st = info.get("status") or {}
+    status_msg = (st.get("msg") or "")[:60].strip()
+    is_working = st.get("state") == "working"
+    now_ms = datetime.now(timezone.utc).timestamp() * 1000.0
+    for mtime_ms, cid, tf in cands[:30]:
+        score = 0
+        try:
+            with tf.open() as f:
+                first_line = f.readline()
+            first = json.loads(first_line) if first_line else {}
+            first_ms = parse_iso_ms(first.get("created_at", ""))
+            # Strong match: first step created shortly after terminal started
+            if created_ms and first_ms:
+                diff = abs(first_ms - created_ms)
+                if diff < 30_000:
+                    score += 100
+                elif diff < 120_000:
+                    score += 50
+            # Strong match: file mtime matches terminal's last status update
+            if status_ms:
+                sdiff = abs(mtime_ms - status_ms)
+                if sdiff < 15_000:
+                    score += 80
+                elif sdiff < 120_000:
+                    score += 45
+            # Active working session: transcript is being written right now
+            if is_working and abs(now_ms - mtime_ms) < 60_000:
+                score += 65
+            # Exact match: status.msg appears near the end of transcript
+            if status_msg and len(status_msg) >= 15:
+                size = tf.stat().st_size
+                with tf.open("rb") as fb:
+                    fb.seek(max(0, size - 16384))
+                    tail = fb.read().decode("utf-8", errors="ignore")
+                if status_msg in tail:
+                    score += 150
+            # Secondary signal: cwd mentioned in first user message
+            if cwd and cwd in first_line:
+                score += 20
+        except Exception:
+            continue
+        if score > best_score:
+            best_score = score
+            best = (cid, tf)
+
+    if best and best_score >= 40:
+        return best
+    return None, None
+
+
+def read_agy(info: dict) -> dict | None:
+    cid, tf = find_agy_transcript(info)
+    if not tf:
+        return None
+
+    fg = info.get("foreground") or {}
+    cwd = fg.get("cwd") or info.get("cwd") or ""
+    turns = []
+    cur = None
+    model = ""
+    first_ts = ""
+    last_ts = ""
+
+    try:
+        with tf.open() as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                step = json.loads(line)
+                stype = step.get("type")
+                ts = step.get("created_at") or ""
+                if ts:
+                    if not first_ts:
+                        first_ts = ts
+                    last_ts = ts
+                if stype == "USER_INPUT":
+                    prompt = extract_user_text(step.get("content"))
+                    if not prompt:
+                        continue
+                    cur = {
+                        "index": len(turns) + 1,
+                        "time": fmt_time(ts),
+                        "prompt": clean_md(prompt, 180),
+                        "prompt_full": prompt[:600],
+                        "outcome": "",
+                        "tools": {"edit": 0, "read": 0, "cmd": 0, "other": 0},
+                        "files": [],
+                    }
+                    turns.append(cur)
+                elif stype == "PLANNER_RESPONSE" and cur is not None:
+                    if step.get("model"):
+                        model = step["model"]
+                    for tc in step.get("tool_calls") or []:
+                        if isinstance(tc, dict):
+                            record_tool(tc.get("name", ""), tc.get("args", {}), cur["tools"], cur["files"])
+                    text = step.get("content")
+                    if isinstance(text, str) and text.strip():
+                        cur["outcome"] = clean_md(text, 220)
+                        cur["outcome_full"] = text.strip()[:800]
+    except Exception:
+        pass
+
+    titles = agy_titles()
+    title = titles.get(cid, "") or info.get("title") or (turns[0]["prompt"][:72] if turns else "Antigravity Session")
+    last_summary = turns[-1]["outcome"] if turns else clean_md((info.get("status") or {}).get("msg", ""), 200)
+
+    return {
+        "source": "antigravity",
+        "title": title,
+        "summary": last_summary,
+        "goal": turns[0]["prompt"] if turns else "",
+        "model": model,
+        "cwd": short_path(cwd),
+        "started_at": fmt_time(first_ts or info.get("created_ms")),
+        "updated_at": fmt_time(last_ts or info.get("status_ms")),
+        "turn_count": len(turns),
+        "turns": turns[-10:][::-1],
+    }
+
+
+def fallback(info: dict) -> dict:
+    fg = info.get("foreground") or {}
+    st = info.get("status") or {}
+    cwd = fg.get("cwd") or info.get("cwd") or ""
+    msg = clean_md(st.get("msg") or "", 220)
+    return {
+        "source": st.get("app") or fg.get("name") or "terminal",
+        "title": info.get("title") or (info.get("labels") or {}).get("where") or info.get("address", ""),
+        "summary": msg,
+        "goal": "",
+        "model": "",
+        "cwd": short_path(cwd),
+        "started_at": fmt_time(info.get("created_ms")),
+        "updated_at": fmt_time(info.get("status_ms")),
+        "turn_count": info.get("turn") or 0,
+        "turns": [],
+    }
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(json.dumps({"error": "missing terminal address"}))
+        return
+    addr = sys.argv[1]
+    info = hc_get(addr)
+    if not info:
+        print(json.dumps({"error": "terminal not found"}))
+        return
+
+    app = ((info.get("status") or {}).get("app") or (info.get("foreground") or {}).get("name") or "").lower()
+    result = None
+    if "grok" in app:
+        result = read_grok(info)
+    elif "antigravity" in app or "agy" in app:
+        result = read_agy(info)
+
+    if not result:
+        result = fallback(info)
+
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

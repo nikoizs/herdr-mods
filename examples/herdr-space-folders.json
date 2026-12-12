@@ -1,0 +1,24 @@
+{
+  "list": [
+    {
+      "id": "f-app",
+      "name": "my-app",
+      "color": "ansi2",
+      "icon": "",
+      "path": "~/Projects/my-app",
+      "match": "~/Projects/my-app*",
+      "folded": false
+    },
+    {
+      "id": "f-org",
+      "name": "my-org",
+      "color": "ansi4",
+      "icon": "",
+      "path": "~/Projects/my-org",
+      "match": "~/Projects/my-org",
+      "folded": false
+    }
+  ],
+  "of": {},
+  "at": 1700000000000
+}

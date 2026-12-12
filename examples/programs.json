@@ -1,0 +1,20 @@
+{
+  "programs": {
+    "orchestrator-agy": {
+      "name": "Orchestrator (Agy)",
+      "icon": "icons/antigravity.svg",
+      "tint": false,
+      "tile": "#1e1b4b",
+      "color": "#ffffff",
+      "run": ["herdr-orchestrator-agy"]
+    },
+    "orchestrator-grok": {
+      "name": "Orchestrator (Grok)",
+      "icon": "icons/grok.svg",
+      "tint": true,
+      "tile": "#0f766e",
+      "color": "#ffffff",
+      "run": ["herdr-orchestrator-grok"]
+    }
+  }
+}

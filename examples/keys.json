@@ -1,0 +1,14 @@
+{
+  "global": {
+    "ctrl-shift-k": "mod.open:bar",
+    "ctrl-shift-d": "mod.open:stats"
+  },
+  "layout:my-herdr": {
+    "alt-down": "space-folders.next",
+    "alt-up": "space-folders.prev",
+    "ctrl-shift-a": "layout.toggle:timeline",
+    "ctrl-shift-d": "mod.open:stats",
+    "ctrl-shift-pagedown": "space-folders.next",
+    "ctrl-shift-pageup": "space-folders.prev"
+  }
+}

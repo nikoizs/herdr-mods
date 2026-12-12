@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+"""collect-stats — Fast, cached stats collector for Herdr Stats Dashboard (Linux & macOS).
+
+Auto-discovers projects from ~/.config/herdr-space-folders.json (if present) and
+GitHub username from `gh api user`. Collects per-project metrics for today / week / total:
+  - Commits (local git repos, deduplicated by git-common-dir)
+  - PRs (via `gh search prs --author <login>`, cached 5m)
+  - Review agents, Plans/Orchestrators, sessions, per-model tokens & calls
+    (from ~/.grok/sessions and ~/.gemini/antigravity-cli/brain)
+  - Live quotas via `agent usage` (Grok Build 2.x) and `agy usage` (or Omarchy cache)
+  - Last 7 days daily commits + agent sessions
+"""
+
+import glob
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.parse
+from datetime import datetime, timedelta
+from pathlib import Path
+
+HOME = Path.home()
+APP_HOME = Path(os.environ.get("HERDR_APP_HOME") or (HOME / ".config" / "herdr-app"))
+CACHE_DIR = APP_HOME / "data" / "stats"
+CACHE_FILE = CACHE_DIR / "cache.json"
+FOLDERS_FILE = HOME / ".config" / "herdr-space-folders.json"
+GROK_HOME = HOME / ".grok"
+AGY_BRAIN = HOME / ".gemini" / "antigravity-cli" / "brain"
+
+DEFAULT_COLORS = ["ansi2", "ansi4", "ansi5", "ansi6", "ansi3", "ansi1"]
+REVIEW_RE = re.compile(r"\b(rev|rev2|review|rereview|reviewer|pr\s*#?\d+)\b", re.I)
+PLAN_RE = re.compile(r"\b(plan|planner|orchestrator|adr|design|architect)\b", re.I)
+
+
+def expand_tilde(p: str) -> str:
+    if not p:
+        return ""
+    if p == "~":
+        return str(HOME)
+    if p.startswith("~/"):
+        return str(HOME / p[2:])
+    return p
+
+
+def compile_rule(pattern: str) -> re.Pattern | None:
+    p = (pattern or "").strip().rstrip("/")
+    if not p:
+        return None
+    body = p.replace("~", "\x00", 1) if p.startswith("~") else p
+    parts = [re.escape(part) for part in body.split("*")]
+    joined = "[^/]*".join(parts).replace("\x00", r"(?:/home/[^/]+|/Users/[^/]+|/root)")
+    prefix = "^" if p.startswith(("/", "~")) else "(?:^|/)"
+    return re.compile(f"{prefix}{joined}(?:/|$)")
+
+
+def load_projects() -> list[dict]:
+    """Load projects from ~/.config/herdr-space-folders.json if available."""
+    projects = []
+    if FOLDERS_FILE.is_file():
+        try:
+            data = json.loads(FOLDERS_FILE.read_text())
+            for idx, f in enumerate(data.get("list") or []):
+                name = (f.get("name") or "").strip()
+                if not name:
+                    continue
+                pid = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-") or f"proj-{idx}"
+                patterns = [p.strip() for p in (f.get("match") or "").split(",") if p.strip()]
+                start_path = (f.get("path") or "").strip()
+                if start_path and not patterns:
+                    patterns = [start_path]
+                rules = [r for r in (compile_rule(p) for p in patterns) if r]
+                projects.append({
+                    "id": pid,
+                    "name": name,
+                    "color": f.get("color") or DEFAULT_COLORS[idx % len(DEFAULT_COLORS)],
+                    "path": expand_tilde(start_path),
+                    "patterns": patterns,
+                    "rules": rules,
+                })
+        except Exception:
+            pass
+    return projects
+
+
+def project_for_cwd(cwd: str, projects: list[dict]) -> str | None:
+    if not cwd or not projects:
+        return None
+    best_id = None
+    best_score = 0
+    for proj in projects:
+        for rule in proj["rules"]:
+            m = rule.search(cwd)
+            if m:
+                score = 1 + m.start() + len(m.group(0).rstrip("/"))
+                if score > best_score:
+                    best_score = score
+                    best_id = proj["id"]
+    return best_id
+
+
+def project_for_repo_full(repo_full: str, projects: list[dict]) -> str | None:
+    r = (repo_full or "").lower()
+    if not r:
+        return None
+    org, _, repo = r.partition("/")
+    for proj in projects:
+        pname = proj["name"].lower()
+        if org == pname or repo == pname or repo.startswith(f"{pname}-"):
+            return proj["id"]
+    return None
+
+
+def empty_bucket():
+    return {
+        "commits": 0,
+        "repos_active": 0,
+        "prs_total": 0,
+        "prs_merged": 0,
+        "prs_open": 0,
+        "prs_draft": 0,
+        "reviews_grok": 0,
+        "reviews_agy": 0,
+        "plans_grok": 0,
+        "plans_agy": 0,
+        "sessions_grok": 0,
+        "sessions_agy": 0,
+        "tokens_grok": 0,
+        "calls_grok": 0,
+        "tokens_agy": 0,
+        "calls_agy": 0,
+    }
+
+
+def make_period_store(projects: list[dict]):
+    return {
+        "all": empty_bucket(),
+        "projects": {p["id"]: empty_bucket() for p in projects},
+        "models": {},
+    }
+
+
+def add_model_usage(periods: dict, p_key: str, model: str, provider: str, tokens: int, calls: int):
+    if not model or (tokens <= 0 and calls <= 0):
+        return
+    mstore = periods[p_key]["models"]
+    cur = mstore.get(model)
+    if not cur:
+        cur = {"model": model, "provider": provider, "tokens": 0, "calls": 0}
+        mstore[model] = cur
+    cur["tokens"] += tokens
+    cur["calls"] += calls
+
+
+def parse_iso_ts(s: str) -> float:
+    if not s:
+        return 0.0
+    try:
+        s2 = str(s).replace("Z", "+00:00")
+        s2 = re.sub(r"(\.\d{6})\d+", r"\1", s2)
+        return datetime.fromisoformat(s2).timestamp()
+    except Exception:
+        return 0.0
+
+
+def git_author_email() -> str:
+    try:
+        r = subprocess.run(["git", "config", "user.email"], capture_output=True, text=True, timeout=2)
+        return r.stdout.strip()
+    except Exception:
+        return ""
+
+
+def gh_username(prev_cache: dict, force: bool) -> str:
+    cached = prev_cache.get("gh_user")
+    if cached and not force:
+        return cached
+    try:
+        r = subprocess.run(["gh", "api", "user", "--jq", ".login"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return cached or ""
+
+
+def discover_repos(projects: list[dict]) -> list[tuple[str, Path]]:
+    """Return deduplicated (project_id, repo_path) pairs (one per git-common-dir)."""
+    seen_common = set()
+    found = []
+
+    def try_add(pid: str, d: Path):
+        if not d.is_dir() or not (d / ".git").exists():
+            return
+        try:
+            r = subprocess.run(
+                ["git", "-C", str(d), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                capture_output=True, text=True, timeout=2,
+            )
+            common = r.stdout.strip() if r.returncode == 0 else str(d)
+        except Exception:
+            common = str(d)
+        if common in seen_common:
+            return
+        seen_common.add(common)
+        found.append((pid, d))
+
+    for proj in projects:
+        pid = proj["id"]
+        # Check start path itself and immediate children
+        if proj["path"]:
+            p = Path(proj["path"])
+            try_add(pid, p)
+            if p.is_dir():
+                for child in p.iterdir():
+                    try_add(pid, child)
+        # Expand glob patterns like ~/Projects/org/*
+        for pat in proj["patterns"]:
+            expanded = expand_tilde(pat)
+            if "*" in expanded:
+                for match in glob.glob(expanded):
+                    try_add(pid, Path(match))
+            else:
+                p = Path(expanded)
+                try_add(pid, p)
+                if p.is_dir():
+                    for child in p.iterdir():
+                        try_add(pid, child)
+    return found
+
+
+def collect_commits(projects: list[dict], periods: dict, daily: dict, start_today: float, start_week: float):
+    email = git_author_email()
+    repos = discover_repos(projects)
+    active_repos = {k: {p["id"]: set() for p in projects} for k in ("today", "week", "total")}
+
+    for pid, repo in repos:
+        cmd = ["git", "-C", str(repo), "log", "--all", "--format=%at"]
+        if email:
+            cmd.append(f"--author={email}")
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+            if r.returncode != 0:
+                continue
+        except Exception:
+            continue
+        for ln in r.stdout.splitlines():
+            ln = ln.strip()
+            if not ln.isdigit():
+                continue
+            ts = int(ln)
+            periods["total"]["all"]["commits"] += 1
+            periods["total"]["projects"][pid]["commits"] += 1
+            active_repos["total"][pid].add(str(repo))
+            if ts >= start_week:
+                periods["week"]["all"]["commits"] += 1
+                periods["week"]["projects"][pid]["commits"] += 1
+                active_repos["week"][pid].add(str(repo))
+            if ts >= start_today:
+                periods["today"]["all"]["commits"] += 1
+                periods["today"]["projects"][pid]["commits"] += 1
+                active_repos["today"][pid].add(str(repo))
+            day_key = datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d")
+            if day_key in daily:
+                daily[day_key]["commits"] += 1
+
+    for k in ("today", "week", "total"):
+        all_set = set()
+        for pid in active_repos[k]:
+            periods[k]["projects"][pid]["repos_active"] = len(active_repos[k][pid])
+            all_set |= active_repos[k][pid]
+        periods[k]["all"]["repos_active"] = len(all_set)
+
+
+def collect_grok_sessions(projects: list[dict], periods: dict, daily: dict, start_today: float, start_week: float):
+    db = GROK_HOME / "sessions" / "session_search.sqlite"
+    seen_ids = set()
+    rows = []
+    if db.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            rows = conn.execute("SELECT session_id, cwd, updated_at, title FROM session_docs").fetchall()
+            conn.close()
+        except Exception:
+            rows = []
+
+    def handle_session(sid: str, cwd: str, ts_sec: float, title: str, tokens: int, calls: int, model_usage: dict):
+        if sid in seen_ids:
+            return
+        seen_ids.add(sid)
+        pid = project_for_cwd(cwd, projects)
+        is_rev = bool(REVIEW_RE.search(title or "") or REVIEW_RE.search(cwd or ""))
+        is_plan = (not is_rev) and bool(PLAN_RE.search(title or ""))
+
+        def bump(p_key: str):
+            targets = [periods[p_key]["all"]]
+            if pid and pid in periods[p_key]["projects"]:
+                targets.append(periods[p_key]["projects"][pid])
+            for target in targets:
+                target["sessions_grok"] += 1
+                target["tokens_grok"] += tokens
+                target["calls_grok"] += calls
+                if is_rev:
+                    target["reviews_grok"] += 1
+                if is_plan:
+                    target["plans_grok"] += 1
+            for mname, mdata in (model_usage or {}).items():
+                add_model_usage(periods, p_key, mname, "grok", int(mdata.get("totalTokens") or 0), int(mdata.get("modelCalls") or 0))
+
+        bump("total")
+        if ts_sec >= start_week:
+            bump("week")
+        if ts_sec >= start_today:
+            bump("today")
+        if ts_sec > 0:
+            day_key = datetime.fromtimestamp(ts_sec).astimezone().strftime("%Y-%m-%d")
+            if day_key in daily:
+                daily[day_key]["sessions"] += 1
+
+    sess_root = GROK_HOME / "sessions"
+    usage_by_id = {}
+    if sess_root.is_dir():
+        for cwd_dir in sess_root.iterdir():
+            if not cwd_dir.is_dir():
+                continue
+            cwd_decoded = urllib.parse.unquote(cwd_dir.name)
+            for sdir in cwd_dir.iterdir():
+                if not sdir.is_dir():
+                    continue
+                sid = sdir.name
+                tokens, calls, model_usage = 0, 0, {}
+                ufile = sdir / "usage.json"
+                if ufile.is_file():
+                    try:
+                        ud = json.loads(ufile.read_text())
+                        s = ud.get("session") or {}
+                        tokens = int(s.get("totalTokens") or 0)
+                        calls = int(s.get("modelCalls") or 0)
+                        model_usage = s.get("modelUsage") or {}
+                    except Exception:
+                        pass
+                usage_by_id[sid] = (tokens, calls, model_usage)
+                sfile = sdir / "summary.json"
+                if sfile.is_file():
+                    try:
+                        sd = json.loads(sfile.read_text())
+                        ts = parse_iso_ts(sd.get("last_active_at") or sd.get("updated_at") or sd.get("created_at") or "")
+                        title = sd.get("generated_title") or sd.get("session_summary") or ""
+                        handle_session(sid, (sd.get("info") or {}).get("cwd") or cwd_decoded, ts, title, tokens, calls, model_usage)
+                    except Exception:
+                        pass
+
+    for sid, cwd, updated_at, title in rows:
+        ts_sec = (updated_at / 1000.0) if updated_at and updated_at > 1e12 else float(updated_at or 0)
+        tokens, calls, model_usage = usage_by_id.get(sid, (0, 0, {}))
+        handle_session(sid, cwd or "", ts_sec, title or "", tokens, calls, model_usage)
+
+
+def collect_agy_sessions(projects: list[dict], periods: dict, daily: dict, start_today: float, start_week: float):
+    if not AGY_BRAIN.is_dir():
+        return
+    titles = {}
+    try:
+        r = subprocess.run(["agy", "conversations", "list", "--limit", "0"], capture_output=True, text=True, timeout=4)
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                m = re.match(r"^([0-9a-f-]{36})\s+\S+\s+\S+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+\S+\s+(.*)$", line.strip())
+                if m:
+                    t = m.group(2).strip()
+                    if t and t != "(untitled)":
+                        titles[m.group(1)] = t
+    except Exception:
+        pass
+
+    proj_names = [(p["id"], p["name"].lower()) for p in projects]
+
+    for d in AGY_BRAIN.iterdir():
+        if not d.is_dir():
+            continue
+        tf = d / ".system_generated" / "logs" / "transcript.jsonl"
+        if not tf.is_file():
+            continue
+        title = titles.get(d.name, "")
+        try:
+            ts_sec = tf.stat().st_mtime
+        except Exception:
+            ts_sec = 0.0
+
+        pid = None
+        tokens = 0
+        calls = 0
+        model_usage = {}
+        first_prompt = ""
+        try:
+            with tf.open() as f:
+                for i, line in enumerate(f):
+                    if i < 5 and pid is None:
+                        low = line.lower()
+                        for proj_id, proj_name in proj_names:
+                            if proj_name in low:
+                                pid = proj_id
+                                break
+                    if '"PLANNER_RESPONSE"' in line or (i == 0 and '"USER_INPUT"' in line):
+                        try:
+                            step = json.loads(line)
+                            if i == 0 and step.get("type") == "USER_INPUT":
+                                first_prompt = str(step.get("content") or "")[:300]
+                            elif step.get("type") == "PLANNER_RESPONSE":
+                                st_tok = int(step.get("input_tokens") or 0) + int(step.get("output_tokens") or 0)
+                                calls += 1
+                                tokens += st_tok
+                                mname = step.get("model") or ""
+                                if mname:
+                                    mc = model_usage.setdefault(mname, [0, 0])
+                                    mc[0] += st_tok
+                                    mc[1] += 1
+                        except Exception:
+                            pass
+        except Exception:
+            continue
+
+        if pid is None:
+            combined_low = f"{title} {first_prompt}".lower()
+            for proj_id, proj_name in proj_names:
+                if proj_name in combined_low:
+                    pid = proj_id
+                    break
+
+        combined = f"{title} {first_prompt[:160]}"
+        is_rev = bool(REVIEW_RE.search(combined))
+        is_plan = (not is_rev) and bool(PLAN_RE.search(combined))
+
+        def bump(p_key: str):
+            targets = [periods[p_key]["all"]]
+            if pid and pid in periods[p_key]["projects"]:
+                targets.append(periods[p_key]["projects"][pid])
+            for target in targets:
+                target["sessions_agy"] += 1
+                target["tokens_agy"] += tokens
+                target["calls_agy"] += calls
+                if is_rev:
+                    target["reviews_agy"] += 1
+                if is_plan:
+                    target["plans_agy"] += 1
+            for mname, (mtok, mcalls) in model_usage.items():
+                add_model_usage(periods, p_key, mname, "agy", mtok, mcalls)
+
+        bump("total")
+        if ts_sec >= start_week:
+            bump("week")
+        if ts_sec >= start_today:
+            bump("today")
+        if ts_sec > 0:
+            day_key = datetime.fromtimestamp(ts_sec).astimezone().strftime("%Y-%m-%d")
+            if day_key in daily:
+                daily[day_key]["sessions"] += 1
+
+
+def collect_prs(user: str, projects: list[dict], prev_cache: dict, force: bool, periods: dict, start_today: float, start_week: float):
+    now = time.time()
+    cached_at = float(prev_cache.get("prs_fetched_at") or 0)
+    raw_prs = prev_cache.get("raw_prs")
+    if user and (force or not isinstance(raw_prs, list) or (now - cached_at) > 300):
+        try:
+            r = subprocess.run(
+                [
+                    "gh", "search", "prs",
+                    "--author", user,
+                    "--limit", "100",
+                    "--sort", "updated",
+                    "--json", "number,title,state,isDraft,createdAt,updatedAt,repository,url",
+                ],
+                capture_output=True, text=True, timeout=10,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                raw_prs = json.loads(r.stdout)
+                cached_at = now
+        except Exception:
+            raw_prs = raw_prs if isinstance(raw_prs, list) else []
+
+    recent = []
+    for pr in raw_prs or []:
+        repo_obj = pr.get("repository") or {}
+        repo_full = repo_obj.get("nameWithOwner") or ""
+        pid = project_for_repo_full(repo_full, projects)
+        state = (pr.get("state") or "open").lower()
+        is_draft = bool(pr.get("isDraft"))
+        eff_state = "merged" if state == "merged" else ("draft" if is_draft and state == "open" else state)
+        ts = parse_iso_ts(pr.get("createdAt") or pr.get("updatedAt") or "")
+        upd = parse_iso_ts(pr.get("updatedAt") or pr.get("createdAt") or "")
+
+        def bump_pr(p_key: str):
+            targets = [periods[p_key]["all"]]
+            if pid and pid in periods[p_key]["projects"]:
+                targets.append(periods[p_key]["projects"][pid])
+            for target in targets:
+                target["prs_total"] += 1
+                if eff_state == "merged":
+                    target["prs_merged"] += 1
+                elif eff_state == "draft":
+                    target["prs_draft"] += 1
+                    target["prs_open"] += 1
+                elif eff_state == "open":
+                    target["prs_open"] += 1
+
+        bump_pr("total")
+        if max(ts, upd) >= start_week:
+            bump_pr("week")
+        if max(ts, upd) >= start_today:
+            bump_pr("today")
+
+        if len(recent) < 6:
+            recent.append({
+                "number": pr.get("number"),
+                "title": (pr.get("title") or "")[:72],
+                "project": pid or (repo_full.split("/")[-1] if repo_full else "other"),
+                "state": eff_state,
+                "url": pr.get("url") or "",
+            })
+
+    return raw_prs or [], recent, cached_at
+
+
+def fmt_reset(iso: str) -> str:
+    ts = parse_iso_ts(iso)
+    if ts <= 0:
+        return ""
+    dt = datetime.fromtimestamp(ts).astimezone()
+    today_str = datetime.now().astimezone().strftime("%Y-%m-%d")
+    return dt.strftime("%H:%M") if dt.strftime("%Y-%m-%d") == today_str else dt.strftime("%m-%d %H:%M")
+
+
+def collect_quotas(prev_cache: dict, force: bool):
+    now = time.time()
+    cached_at = float(prev_cache.get("quota_fetched_at") or 0)
+    quotas = prev_cache.get("quotas")
+    grok_quota = prev_cache.get("grok_quota") or {}
+
+    # 1. Antigravity quota: prefer Omarchy live cache if present, else `agy usage` CLI
+    parsed = []
+    omarchy_usage = HOME / ".cache" / "omarchy" / "agent-usage"
+    if omarchy_usage.is_dir():
+        agy_files = sorted(omarchy_usage.glob("agy-limits-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if agy_files:
+            try:
+                ad = json.loads(agy_files[0].read_text())
+                for lim in ad.get("limits") or []:
+                    lbl = lim.get("label") or lim.get("title") or ""
+                    short_lbl = (
+                        "Gemini 5h" if "5-hour" in lbl or lbl == "Session"
+                        else "Gemini Weekly" if "7-day" in lbl or lbl == "Weekly"
+                        else lbl
+                    )
+                    used_pct = float(lim.get("percent") or 0.0)
+                    rem_pct = max(0, min(100, round((1.0 - used_pct) * 100)))
+                    parsed.append({
+                        "provider": "agy",
+                        "label": short_lbl,
+                        "pct": rem_pct,
+                        "status": f"{rem_pct}%",
+                        "reset": fmt_reset(lim.get("resetsAt") or ""),
+                    })
+            except Exception:
+                pass
+
+    if not parsed and (force or not isinstance(quotas, list) or (now - cached_at) > 180):
+        try:
+            r = subprocess.run(["agy", "usage"], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0:
+                clean = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", r.stdout)
+                for line in clean.splitlines():
+                    m = re.match(
+                        r"^(Gemini Models|Claude and GPT models)\s+(Weekly Limit Remaining|Five Hour Limit Remaining)\s+(\d+%|disabled)\s*(.*)$",
+                        line.strip(),
+                    )
+                    if m:
+                        group, window_lbl, pct_str, reset = m.groups()
+                        short_group = "Gemini" if "Gemini" in group else "Claude/GPT"
+                        short_win = "5h" if "Five Hour" in window_lbl else "Weekly"
+                        pct = int(pct_str[:-1]) if pct_str.endswith("%") else None
+                        parsed.append({
+                            "provider": "agy",
+                            "label": f"{short_group} {short_win}",
+                            "pct": pct,
+                            "status": pct_str,
+                            "reset": "",
+                        })
+        except Exception:
+            pass
+
+    if not parsed and isinstance(quotas, list):
+        parsed = quotas
+
+    # 2. Live Grok quota via `agent usage` (unified Grok Build CLI 2.x), cached 3m
+    plan_name = grok_quota.get("plan") or "Grok"
+    grok_limits = grok_quota.get("limits") or []
+    if force or not grok_limits or (now - cached_at) > 180:
+        try:
+            r = subprocess.run(["agent", "usage"], capture_output=True, text=True, timeout=8)
+            if r.returncode == 0 and r.stdout.strip():
+                clean_g = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", r.stdout)
+                pm = re.search(r"^Plan:\s*(.+)$", clean_g, re.M)
+                wm = re.search(r"^Weekly limit:\s*(\d+)%", clean_g, re.M)
+                rm = re.search(r"^Next reset:\s*(.+)$", clean_g, re.M)
+                if pm:
+                    plan_name = pm.group(1).strip()
+                if wm:
+                    used_pct = int(wm.group(1))
+                    rem_pct = max(0, min(100, 100 - used_pct))
+                    reset_lbl = rm.group(1).strip() if rm else ""
+                    reset_lbl = re.sub(r"^([A-Za-z]{3})[a-z]+\s+(\d+),\s*", r"\1 \2 ", reset_lbl)
+                    grok_limits = [{
+                        "provider": "grok",
+                        "label": "Grok Weekly",
+                        "pct": rem_pct,
+                        "status": f"{rem_pct}%",
+                        "reset": reset_lbl,
+                    }]
+        except Exception:
+            pass
+
+    return parsed, {"plan": plan_name, "limits": grok_limits}, now
+
+
+def main():
+    force = "--refresh" in sys.argv
+    prev = {}
+    if CACHE_FILE.is_file():
+        try:
+            prev = json.loads(CACHE_FILE.read_text())
+        except Exception:
+            prev = {}
+
+    projects = load_projects()
+    gh_user = gh_username(prev, force)
+
+    now_dt = datetime.now().astimezone()
+    start_today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    start_week = (now_dt - timedelta(days=now_dt.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+    daily = {}
+    day_order = []
+    for offset in range(6, -1, -1):
+        d = now_dt - timedelta(days=offset)
+        key = d.strftime("%Y-%m-%d")
+        day_order.append(key)
+        daily[key] = {"date": key, "label": d.strftime("%a")[0], "commits": 0, "sessions": 0, "is_today": offset == 0}
+
+    periods = {k: make_period_store(projects) for k in ("today", "week", "total")}
+    collect_commits(projects, periods, daily, start_today, start_week)
+    collect_grok_sessions(projects, periods, daily, start_today, start_week)
+    collect_agy_sessions(projects, periods, daily, start_today, start_week)
+    raw_prs, recent_prs, prs_at = collect_prs(gh_user, projects, prev, force, periods, start_today, start_week)
+    quotas, grok_quota, quota_at = collect_quotas(prev, force)
+
+    for pk in ("today", "week", "total"):
+        periods[pk]["models"] = sorted(
+            periods[pk]["models"].values(),
+            key=lambda x: (-x["tokens"], -x["calls"]),
+        )
+
+    out = {
+        "updated_at": now_dt.strftime("%H:%M"),
+        "updated_ts": time.time(),
+        "gh_user": gh_user,
+        "projects": [{"id": p["id"], "name": p["name"], "color": p["color"]} for p in projects],
+        "periods": periods,
+        "daily": [daily[k] for k in day_order],
+        "recent_prs": recent_prs,
+        "quotas": quotas,
+        "grok_quota": grok_quota,
+        "prs_fetched_at": prs_at,
+        "quota_fetched_at": quota_at,
+        "raw_prs": raw_prs,
+    }
+
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = CACHE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(out))
+        tmp.replace(CACHE_FILE)
+    except Exception:
+        pass
+
+    out.pop("raw_prs", None)
+    print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""herdr-gc — Safe garbage collector for stale herdr-core (hc) agents and terminals.
+
+Dry-run by default. Never touches working, blocked, pinned, orchestrator,
+currently focused, or calling terminals.
+
+Examples:
+  herdr-gc                          # dry-run: exited + done/idle agents > 2h old
+  herdr-gc --older-than 30m         # dry-run with 30m age threshold
+  herdr-gc --shells                 # also include stale plain shell tabs
+  herdr-gc --space 'adr0006-*'      # restrict to matching space names
+  herdr-gc --apply                  # actually kill/rm the listed candidates
+"""
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+SHELLS = {"bash", "zsh", "fish", "sh", "nu", "dash", "ksh"}
+
+
+def parse_duration_sec(spec: str) -> int:
+    m = re.fullmatch(r"(\d+)\s*([smhd]?)", spec.strip().lower())
+    if not m:
+        raise ValueError(f"invalid duration: {spec!r} (use e.g. 30m, 2h, 1d)")
+    val = int(m.group(1))
+    unit = m.group(2) or "m"
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    return val * mult
+
+
+def fmt_age(sec: float) -> str:
+    s = max(0, int(sec))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        h, m = divmod(s // 60, 60)
+        return f"{h}h{m:02d}m" if m else f"{h}h"
+    return f"{s // 86400}d{(s % 86400) // 3600}h"
+
+
+def run_json(cmd: list[str]) -> dict:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            return json.loads(r.stdout)
+    except Exception:
+        pass
+    return {}
+
+
+def main():
+    p = argparse.ArgumentParser(description="Safe garbage collector for stale hc terminals/agents (dry-run by default).")
+    p.add_argument("--older-than", default="2h", help="Minimum idle/done age to collect (e.g. 30m, 2h, 1d, 0m). Default: 2h")
+    p.add_argument("--shells", action="store_true", help="Also include stale plain shell terminals (bash/zsh/fish)")
+    p.add_argument("--space", default=None, help="Only match terminals whose space name matches this glob (e.g. 'adr0006-*')")
+    p.add_argument("--apply", action="store_true", help="Execute hc rm / hc kill (without this flag, only prints dry-run)")
+    args = p.parse_args()
+
+    try:
+        min_age = parse_duration_sec(args.older_than)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(2)
+
+    ls_data = run_json(["hc", "ls", "--all", "--json"])
+    terminals = ls_data.get("terminals") or []
+    if not terminals:
+        print("No hc terminals found.")
+        return
+
+    # Protect the currently focused agent/terminal and our own calling terminal
+    protected = set()
+    if os.environ.get("HC_TERMINAL_ID"):
+        protected.add(os.environ["HC_TERMINAL_ID"])
+    app_status = run_json(["herdr-app", "status"])
+    if app_status.get("agent"):
+        protected.add(app_status["agent"])
+
+    now_ms = time.time() * 1000.0
+    to_rm = []
+    to_kill_agents = []
+    to_kill_shells = []
+    skipped_protected = 0
+
+    for t in terminals:
+        addr = t.get("address") or ""
+        if not addr:
+            continue
+        state = t.get("state") or ""
+        where = t.get("where") or ""
+        space_name = where.split(" / ")[0].strip() if " / " in where else where.strip()
+        if args.space and not fnmatch.fnmatch(space_name, args.space):
+            continue
+
+        # 1. Exited/finished records -> hc rm
+        if state != "live":
+            to_rm.append((addr, t.get("agent") or "exited", where, state))
+            continue
+
+        # Fetch full details for live candidates only when needed
+        status = (t.get("status") or "").lower()
+        agent = (t.get("agent") or "").lower()
+
+        if addr in protected or status in ("working", "blocked"):
+            skipped_protected += 1
+            continue
+
+        is_shell = (not status) and (agent in SHELLS or agent == "")
+        if is_shell and not args.shells:
+            continue
+        if not is_shell and status not in ("done", "idle"):
+            continue
+
+        info = run_json(["hc", "get", "--json", addr])
+        labels = info.get("labels") or {}
+        if labels.get("herdr.pinned") or labels.get("herdr.role") == "orchestrator":
+            skipped_protected += 1
+            continue
+        if "orchestrator" in where.lower():
+            skipped_protected += 1
+            continue
+
+        # Age since last status change (for agents) or creation (for shells)
+        ref_ms = info.get("status_ms") or info.get("created_ms") or 0
+        age_sec = (now_ms - ref_ms) / 1000.0 if ref_ms else 0
+        if age_sec < min_age:
+            continue
+
+        entry = (addr, agent or "shell", where or info.get("cwd", ""), status or "shell", age_sec)
+        if is_shell:
+            to_kill_shells.append(entry)
+        else:
+            to_kill_agents.append(entry)
+
+    total = len(to_rm) + len(to_kill_agents) + len(to_kill_shells)
+    mode = "APPLY" if args.apply else "DRY-RUN"
+    print(f"herdr-gc [{mode}]  (older-than={args.older_than}, shells={args.shells}, space={args.space or '*'})")
+    print(f"Protected (active/working/blocked/pinned/orchestrator): {skipped_protected}")
+
+    if total == 0:
+        print("Nothing to clean up.")
+        return
+
+    if to_rm:
+        print(f"\nExited records to remove with `hc rm` ({len(to_rm)}):")
+        for addr, agent, where, st in to_rm:
+            print(f"  {addr:<5} {agent:<12} {st:<8} {where}")
+
+    if to_kill_agents:
+        print(f"\nStale agents to end with `hc kill` ({len(to_kill_agents)}):")
+        for addr, agent, where, st, age in sorted(to_kill_agents, key=lambda x: -x[4]):
+            print(f"  {addr:<5} {agent:<12} {st:<8} {fmt_age(age):<7} {where}")
+
+    if to_kill_shells:
+        print(f"\nStale shells to end with `hc kill` ({len(to_kill_shells)}):")
+        for addr, agent, where, st, age in sorted(to_kill_shells, key=lambda x: -x[4]):
+            print(f"  {addr:<5} {agent:<12} {st:<8} {fmt_age(age):<7} {where}")
+
+    if not args.apply:
+        flag_str = f"--older-than {args.older_than}"
+        if args.shells:
+            flag_str += " --shells"
+        if args.space:
+            flag_str += f" --space '{args.space}'"
+        print(f"\nDry-run only — nothing changed. Run `herdr-gc {flag_str} --apply` to clean up {total} item(s).")
+        return
+
+    ok = 0
+    for addr, *_ in to_rm:
+        if subprocess.run(["hc", "rm", addr], capture_output=True).returncode == 0:
+            ok += 1
+    for addr, *_ in to_kill_agents + to_kill_shells:
+        if subprocess.run(["hc", "kill", addr], capture_output=True).returncode == 0:
+            subprocess.run(["hc", "rm", addr], capture_output=True)
+            ok += 1
+    print(f"\nCleaned up {ok}/{total} terminal(s).")
+
+
+if __name__ == "__main__":
+    main()

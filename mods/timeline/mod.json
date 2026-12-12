@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "Timeline",
+  "palette": [
+    {
+      "title": "Toggle Session Timeline",
+      "command": "layout.toggle",
+      "args": { "id": "timeline" },
+      "words": "session summary history turns timeline grok agy"
+    }
+  ]
+}

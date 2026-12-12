@@ -1,0 +1,17 @@
+{
+  "place": "none",
+  "title": "Stats",
+  "overlay": {
+    "kind": "dialog",
+    "width": 980,
+    "height": 700
+  },
+  "palette": [
+    {
+      "title": "Stats Dashboard",
+      "command": "mod.open",
+      "args": { "name": "stats" },
+      "words": "stats dashboard commits prs reviews plans quota usage limits grok agy"
+    }
+  ]
+}

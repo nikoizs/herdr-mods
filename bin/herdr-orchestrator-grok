@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ -n "${HC_TERMINAL_ID:-}" ]]; then
+  hc label "$HC_TERMINAL_ID" herdr.pinned=1 herdr.role=orchestrator >/dev/null 2>&1 || true
+  tab_id=$(hc get --json "$HC_TERMINAL_ID" 2>/dev/null | jq -r '.labels["herdr.tab"] // empty' 2>/dev/null || true)
+  if [[ -n "$tab_id" ]]; then
+    herdr-app do tab.rename --id "$tab_id" --name "Orchestrator (Grok)" >/dev/null 2>&1 || true
+    herdr-app do tab.move --id "$tab_id" --index 1 >/dev/null 2>&1 || true
+  fi
+fi
+
+exec agent --no-subagents --permission-mode auto --allow "Bash(hc *)" --deny "Bash(git commit*)" --deny "Bash(git push*)" --deny "Bash(git rebase*)" --rules 'You are the project orchestrator in herdr-core (hc). Read the project docs first. Plan and delegate only — never edit files, run builds, commit, push, deploy, or publish. Delegate scoped work via `hc run --bg --name <name> --cwd <path> <implementer|implementer-agy|reviewer|reviewer-agy> "<task> Report with hc send $HC_TERMINAL_ID when done or stuck."`, wait with `hc wait --children`, and once a worker is finished and no follow-up is needed, clean it up with `hc kill <name>`.'
